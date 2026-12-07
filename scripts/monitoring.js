@@ -15,15 +15,17 @@ function resource(Type, Properties, why, must = [], extra = {}) {
   return { Type, Properties, Metadata: { 'com.aws.cloudformation.Context': { why, must } }, ...extra };
 }
 try {
-  const outputs = Object.fromEntries(aws(['cloudformation', 'describe-stacks', '--stack-name', stack]).Stacks[0].Outputs.map(o => [o.OutputKey, o.OutputValue]));
+  // Browser-based deployments can supply identifiers verified in the AWS console.
+  // This file contains resource identifiers only, never secret values.
+  const inventory = process.env.MONITORING_INVENTORY ? JSON.parse(fs.readFileSync(process.env.MONITORING_INVENTORY, 'utf8')) : null;
+  const outputs = inventory?.outputs || Object.fromEntries(aws(['cloudformation', 'describe-stacks', '--stack-name', stack]).Stacks[0].Outputs.map(o => [o.OutputKey, o.OutputValue]));
   const environment = outputs.EnvironmentName;
-  const resources = aws(['elasticbeanstalk', 'describe-environment-resources', '--environment-name', environment]).EnvironmentResources;
+  const resources = inventory ? { AutoScalingGroups: [{ Name: inventory.autoScalingGroup }], LoadBalancers: [{ Name: inventory.loadBalancerName }] } : aws(['elasticbeanstalk', 'describe-environment-resources', '--environment-name', environment]).EnvironmentResources;
   const asg = resources.AutoScalingGroups[0]?.Name;
   const lbName = resources.LoadBalancers[0]?.Name;
   if (!asg || !lbName) throw new Error('Environment has no ASG/ALB yet. Wait for a healthy load-balanced deployment.');
-  const lb = aws(['elbv2', 'describe-load-balancers', '--names', lbName]).LoadBalancers[0];
-  const lbDimension = lb.LoadBalancerArn.split(':loadbalancer/')[1];
-  const groups = aws(['logs', 'describe-log-groups', '--log-group-name-prefix', `/aws/elasticbeanstalk/${environment}/`]).logGroups;
+  const lbDimension = inventory?.loadBalancerDimension || aws(['elbv2', 'describe-load-balancers', '--names', lbName]).LoadBalancers[0].LoadBalancerArn.split(':loadbalancer/')[1];
+  const groups = inventory ? [{ logGroupName: inventory.stdoutLogGroup || '' }] : aws(['logs', 'describe-log-groups', '--log-group-name-prefix', `/aws/elasticbeanstalk/${environment}/`]).logGroups;
   const stdout = groups.find(g => g.logGroupName.endsWith('/stdouterr.log'))?.logGroupName;
   if (!stdout) throw new Error('Docker stdout log group is not visible yet. Check Beanstalk log streaming before creating the filter.');
   const namespace = `Assignment/${environment}`;

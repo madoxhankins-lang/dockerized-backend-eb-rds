@@ -4,6 +4,7 @@ node_modules/
 !.env.example
 *.zip
 *.log
+infra/monitoring.generated.json
 .local/
 .elasticbeanstalk/*
 !.elasticbeanstalk/config.yml

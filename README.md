@@ -82,6 +82,8 @@ No runtime AWS SDK calls are present in this API; the platform role supports Bea
 
 After deployment, `scripts/monitoring.js` discovers the live ASG, ALB, database ID, and Docker log group and generates a separate monitoring stack. Rerun it if the environment or load balancer is replaced.
 
+If deploying through the AWS console with separate CLI permissions, set `MONITORING_INVENTORY` to a local JSON file containing console-verified identifiers: `outputs` (with `EnvironmentName` and `DatabaseId`), `autoScalingGroup`, `loadBalancerName`, `loadBalancerDimension` (the ARN suffix starting with `app/`), and `stdoutLogGroup`. Running `node scripts/monitoring.js` then generates the template without AWS API discovery calls. Upload the generated template through CloudFormation. Do not place secret values in this inventory file. The generated monitoring template is excluded from Git because it contains deployment-specific identifiers.
+
 | Alarm | Metric | Trigger |
 | --- | --- | --- |
 | HighCPU | EC2 CPUUtilization, ASG dimension | Average over 70% for five consecutive 60-second periods |
