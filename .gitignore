@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.zip
+*.log
+.local/
+.elasticbeanstalk/*
+!.elasticbeanstalk/config.yml

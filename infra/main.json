@@ -1,0 +1,1082 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Docker task API on Elastic Beanstalk with private RDS PostgreSQL, scoped instance permissions, and centralized logs; sized for a classroom demonstration.",
+  "Metadata": {
+    "AWSToolsMetrics": {
+      "AWSAgentToolkit": "aws-cloudformation@3"
+    }
+  },
+  "Parameters": {
+    "SourceBucket": {
+      "Type": "String",
+      "AllowedPattern": "[a-z0-9.-]+"
+    },
+    "SourceKey": {
+      "Type": "String",
+      "AllowedPattern": "[A-Za-z0-9/_.-]+"
+    },
+    "SolutionStack": {
+      "Type": "String",
+      "Description": "Current 64bit Amazon Linux 2023 Docker solution stack, discovered by the deploy script"
+    },
+    "AllowedClientCidr": {
+      "Type": "String",
+      "Description": "Your public IPv4 address /32; HTTP demo is restricted to this CIDR",
+      "AllowedPattern": "(\\d{1,3}\\.){3}\\d{1,3}/(3[0-2]|[12]?\\d)"
+    },
+    "MultiAZ": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "DemoMode": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "CertificateArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional same-region ACM certificate for your custom domain"
+    }
+  },
+  "Conditions": {
+    "UseMultiAZ": {
+      "Fn::Equals": [
+        {
+          "Ref": "MultiAZ"
+        },
+        "true"
+      ]
+    },
+    "UseHttps": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "CertificateArn"
+            },
+            ""
+          ]
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "Vpc": {
+      "Type": "AWS::EC2::VPC",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Isolate the assignment from existing workloads.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "CidrBlock": "10.42.0.0/16",
+        "EnableDnsSupport": true,
+        "EnableDnsHostnames": true
+      }
+    },
+    "InternetGateway": {
+      "Type": "AWS::EC2::InternetGateway",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Permit Beanstalk public-subnet instances to pull base images without a NAT gateway.",
+          "must": []
+        }
+      },
+      "Properties": {}
+    },
+    "GatewayAttachment": {
+      "Type": "AWS::EC2::VPCGatewayAttachment",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Attach internet egress for the public tier.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "InternetGatewayId": {
+          "Ref": "InternetGateway"
+        }
+      }
+    },
+    "PublicRoutes": {
+      "Type": "AWS::EC2::RouteTable",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Only the web tier has an internet route.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        }
+      }
+    },
+    "InternetRoute": {
+      "Type": "AWS::EC2::Route",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Support managed platform downloads and Docker image pulls.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "RouteTableId": {
+          "Ref": "PublicRoutes"
+        },
+        "DestinationCidrBlock": "0.0.0.0/0",
+        "GatewayId": {
+          "Ref": "InternetGateway"
+        }
+      },
+      "DependsOn": "GatewayAttachment"
+    },
+    "PrivateRoutes": {
+      "Type": "AWS::EC2::RouteTable",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "RDS needs only local VPC connectivity.",
+          "must": [
+            "No internet default route."
+          ]
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        }
+      }
+    },
+    "Public0": {
+      "Type": "AWS::EC2::Subnet",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "ALB and cost-conscious Beanstalk instance placement.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "AvailabilityZone": {
+          "Fn::Select": [
+            0,
+            {
+              "Fn::GetAZs": ""
+            }
+          ]
+        },
+        "CidrBlock": "10.42.0.0/24",
+        "MapPublicIpOnLaunch": true
+      }
+    },
+    "Private0": {
+      "Type": "AWS::EC2::Subnet",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Database subnet in a second availability zone for RDS subnet-group requirements.",
+          "must": [
+            "Keep database subnets private."
+          ]
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "AvailabilityZone": {
+          "Fn::Select": [
+            0,
+            {
+              "Fn::GetAZs": ""
+            }
+          ]
+        },
+        "CidrBlock": "10.42.10.0/24",
+        "MapPublicIpOnLaunch": false
+      }
+    },
+    "PublicAssociation0": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Apply the intended tier routing.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "SubnetId": {
+          "Ref": "Public0"
+        },
+        "RouteTableId": {
+          "Ref": "PublicRoutes"
+        }
+      }
+    },
+    "PrivateAssociation0": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Apply the intended tier routing.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "SubnetId": {
+          "Ref": "Private0"
+        },
+        "RouteTableId": {
+          "Ref": "PrivateRoutes"
+        }
+      }
+    },
+    "Public1": {
+      "Type": "AWS::EC2::Subnet",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "ALB and cost-conscious Beanstalk instance placement.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "AvailabilityZone": {
+          "Fn::Select": [
+            1,
+            {
+              "Fn::GetAZs": ""
+            }
+          ]
+        },
+        "CidrBlock": "10.42.1.0/24",
+        "MapPublicIpOnLaunch": true
+      }
+    },
+    "Private1": {
+      "Type": "AWS::EC2::Subnet",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Database subnet in a second availability zone for RDS subnet-group requirements.",
+          "must": [
+            "Keep database subnets private."
+          ]
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "AvailabilityZone": {
+          "Fn::Select": [
+            1,
+            {
+              "Fn::GetAZs": ""
+            }
+          ]
+        },
+        "CidrBlock": "10.42.11.0/24",
+        "MapPublicIpOnLaunch": false
+      }
+    },
+    "PublicAssociation1": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Apply the intended tier routing.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "SubnetId": {
+          "Ref": "Public1"
+        },
+        "RouteTableId": {
+          "Ref": "PublicRoutes"
+        }
+      }
+    },
+    "PrivateAssociation1": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Apply the intended tier routing.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "SubnetId": {
+          "Ref": "Private1"
+        },
+        "RouteTableId": {
+          "Ref": "PrivateRoutes"
+        }
+      }
+    },
+    "LoadBalancerSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Limit the classroom endpoint to the student network.",
+          "must": [
+            "Do not open SSH or database ports to clients."
+          ]
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "GroupDescription": "Web access only from the requested client CIDR",
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 80,
+            "ToPort": 80,
+            "CidrIp": {
+              "Ref": "AllowedClientCidr"
+            }
+          },
+          {
+            "Fn::If": [
+              "UseHttps",
+              {
+                "IpProtocol": "tcp",
+                "FromPort": 443,
+                "ToPort": 443,
+                "CidrIp": {
+                  "Ref": "AllowedClientCidr"
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "AppSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Instance public addresses provide egress; ingress is through the ALB only.",
+          "must": [
+            "No direct client ingress."
+          ]
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "GroupDescription": "Only ALB can reach Beanstalk nginx",
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 80,
+            "ToPort": 80,
+            "SourceSecurityGroupId": {
+              "Ref": "LoadBalancerSecurityGroup"
+            }
+          }
+        ]
+      }
+    },
+    "DatabaseSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Use a source security-group reference instead of changing instance IP ranges.",
+          "must": [
+            "Never allow PostgreSQL ingress from a public CIDR."
+          ]
+        }
+      },
+      "Properties": {
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "GroupDescription": "Only Beanstalk instances can reach PostgreSQL",
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 5432,
+            "ToPort": 5432,
+            "SourceSecurityGroupId": {
+              "Ref": "AppSecurityGroup"
+            }
+          }
+        ]
+      }
+    },
+    "DatabaseSubnets": {
+      "Type": "AWS::RDS::DBSubnetGroup",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Keep the database independent of the Beanstalk environment.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "DBSubnetGroupDescription": "Private subnets for assignment PostgreSQL",
+        "SubnetIds": [
+          {
+            "Ref": "Private0"
+          },
+          {
+            "Ref": "Private1"
+          }
+        ]
+      }
+    },
+    "DatabaseSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Generate the database password without placing it in code or stack parameters.",
+          "must": [
+            "Never output the SecretString."
+          ]
+        }
+      },
+      "Properties": {
+        "Description": "Assignment database credentials",
+        "GenerateSecretString": {
+          "SecretStringTemplate": "{\"username\":\"tasksadmin\"}",
+          "GenerateStringKey": "password",
+          "PasswordLength": 40,
+          "ExcludePunctuation": true
+        }
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "ApiSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate API authentication from database credentials.",
+          "must": [
+            "Never output the SecretString."
+          ]
+        }
+      },
+      "Properties": {
+        "Description": "Assignment API key",
+        "GenerateSecretString": {
+          "PasswordLength": 48,
+          "ExcludePunctuation": true
+        }
+      },
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain"
+    },
+    "Database": {
+      "Type": "AWS::RDS::DBInstance",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Small managed PostgreSQL with backups; optional Multi-AZ costs more.",
+          "must": [
+            "Private endpoint only; preserve data in a final snapshot on stack deletion."
+          ]
+        }
+      },
+      "Properties": {
+        "Engine": "postgres",
+        "DBInstanceClass": "db.t4g.micro",
+        "AllocatedStorage": "20",
+        "StorageType": "gp3",
+        "StorageEncrypted": true,
+        "DBName": "tasksdb",
+        "MasterUsername": {
+          "Fn::Sub": "{{resolve:secretsmanager:${DatabaseSecret}:SecretString:username}}"
+        },
+        "MasterUserPassword": {
+          "Fn::Sub": "{{resolve:secretsmanager:${DatabaseSecret}:SecretString:password}}"
+        },
+        "DBSubnetGroupName": {
+          "Ref": "DatabaseSubnets"
+        },
+        "VPCSecurityGroups": [
+          {
+            "Ref": "DatabaseSecurityGroup"
+          }
+        ],
+        "PubliclyAccessible": false,
+        "BackupRetentionPeriod": 7,
+        "MultiAZ": {
+          "Fn::If": [
+            "UseMultiAZ",
+            true,
+            false
+          ]
+        },
+        "AutoMinorVersionUpgrade": true,
+        "CopyTagsToSnapshot": true,
+        "EnableCloudwatchLogsExports": [
+          "postgresql"
+        ],
+        "Tags": [
+          {
+            "Key": "Purpose",
+            "Value": "DockerBackendAssignment"
+          }
+        ]
+      },
+      "DeletionPolicy": "Snapshot",
+      "UpdateReplacePolicy": "Snapshot"
+    },
+    "InstanceRole": {
+      "Type": "AWS::IAM::Role",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Permit only bundle downloads, environment logs/health, and the two named secrets.",
+          "must": [
+            "No IAM administration, database management, or account-wide S3 access."
+          ]
+        }
+      },
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ec2.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ScopedBeanstalkInstance",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::${SourceBucket}/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::elasticbeanstalk-${AWS::Region}-${AWS::AccountId}/*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:ListBucket",
+                    "s3:GetBucketLocation"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::${SourceBucket}"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::elasticbeanstalk-${AWS::Region}-${AWS::AccountId}"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:PutObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::elasticbeanstalk-${AWS::Region}-${AWS::AccountId}/resources/environments/logs/*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogGroup",
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents",
+                    "logs:DescribeLogStreams"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/elasticbeanstalk/${AWS::StackName}-web/*:*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:DescribeLogGroups"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticbeanstalk:PutInstanceStatistics"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:elasticbeanstalk:${AWS::Region}:${AWS::AccountId}:application/${AWS::StackName}-api"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:elasticbeanstalk:${AWS::Region}:${AWS::AccountId}:environment/${AWS::StackName}-api/${AWS::StackName}-web"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:GetSecretValue"
+                  ],
+                  "Resource": [
+                    {
+                      "Ref": "DatabaseSecret"
+                    },
+                    {
+                      "Ref": "ApiSecret"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "InstanceProfile": {
+      "Type": "AWS::IAM::InstanceProfile",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Attach the scoped runtime role to Beanstalk EC2 instances.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "Roles": [
+          {
+            "Ref": "InstanceRole"
+          }
+        ]
+      }
+    },
+    "ServiceRole": {
+      "Type": "AWS::IAM::Role",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Use the documented Beanstalk enhanced-health service role separately from application permissions.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "elasticbeanstalk.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "sts:ExternalId": "elasticbeanstalk"
+                }
+              }
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSElasticBeanstalkEnhancedHealth"
+          }
+        ]
+      }
+    },
+    "Application": {
+      "Type": "AWS::ElasticBeanstalk::Application",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Container application managed by Beanstalk.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "ApplicationName": {
+          "Fn::Sub": "${AWS::StackName}-api"
+        },
+        "Description": "Task CRUD API assignment"
+      }
+    },
+    "Version": {
+      "Type": "AWS::ElasticBeanstalk::ApplicationVersion",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "A ZIP containing a Dockerfile triggers a container build on the Docker platform.",
+          "must": []
+        }
+      },
+      "Properties": {
+        "ApplicationName": {
+          "Ref": "Application"
+        },
+        "SourceBundle": {
+          "S3Bucket": {
+            "Ref": "SourceBucket"
+          },
+          "S3Key": {
+            "Ref": "SourceKey"
+          }
+        }
+      }
+    },
+    "Environment": {
+      "Type": "AWS::ElasticBeanstalk::Environment",
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "One small web instance behind an ALB for a short-lived classroom demo.",
+          "must": [
+            "Use a current Docker AL2023 platform with native secrets support.",
+            "Never attach the database lifecycle to Beanstalk."
+          ]
+        }
+      },
+      "Properties": {
+        "ApplicationName": {
+          "Ref": "Application"
+        },
+        "EnvironmentName": {
+          "Fn::Sub": "${AWS::StackName}-web"
+        },
+        "VersionLabel": {
+          "Ref": "Version"
+        },
+        "SolutionStackName": {
+          "Ref": "SolutionStack"
+        },
+        "Tier": {
+          "Name": "WebServer",
+          "Type": "Standard",
+          "Version": "1.0"
+        },
+        "OptionSettings": [
+          {
+            "Namespace": "aws:elasticbeanstalk:environment",
+            "OptionName": "EnvironmentType",
+            "Value": "LoadBalanced"
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:environment",
+            "OptionName": "LoadBalancerType",
+            "Value": "application"
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:environment",
+            "OptionName": "ServiceRole",
+            "Value": {
+              "Fn::GetAtt": [
+                "ServiceRole",
+                "Arn"
+              ]
+            }
+          },
+          {
+            "Namespace": "aws:autoscaling:launchconfiguration",
+            "OptionName": "IamInstanceProfile",
+            "Value": {
+              "Ref": "InstanceProfile"
+            }
+          },
+          {
+            "Namespace": "aws:autoscaling:launchconfiguration",
+            "OptionName": "SecurityGroups",
+            "Value": {
+              "Ref": "AppSecurityGroup"
+            }
+          },
+          {
+            "Namespace": "aws:autoscaling:launchconfiguration",
+            "OptionName": "DisableDefaultEC2SecurityGroup",
+            "Value": "true"
+          },
+          {
+            "Namespace": "aws:autoscaling:launchconfiguration",
+            "OptionName": "DisableIMDSv1",
+            "Value": "true"
+          },
+          {
+            "Namespace": "aws:autoscaling:launchconfiguration",
+            "OptionName": "MonitoringInterval",
+            "Value": "1 minute"
+          },
+          {
+            "Namespace": "aws:ec2:instances",
+            "OptionName": "InstanceTypes",
+            "Value": "t3.small"
+          },
+          {
+            "Namespace": "aws:autoscaling:asg",
+            "OptionName": "MinSize",
+            "Value": "1"
+          },
+          {
+            "Namespace": "aws:autoscaling:asg",
+            "OptionName": "MaxSize",
+            "Value": "1"
+          },
+          {
+            "Namespace": "aws:ec2:vpc",
+            "OptionName": "VPCId",
+            "Value": {
+              "Ref": "Vpc"
+            }
+          },
+          {
+            "Namespace": "aws:ec2:vpc",
+            "OptionName": "Subnets",
+            "Value": {
+              "Fn::Join": [
+                ",",
+                [
+                  {
+                    "Ref": "Public0"
+                  },
+                  {
+                    "Ref": "Public1"
+                  }
+                ]
+              ]
+            }
+          },
+          {
+            "Namespace": "aws:ec2:vpc",
+            "OptionName": "ELBSubnets",
+            "Value": {
+              "Fn::Join": [
+                ",",
+                [
+                  {
+                    "Ref": "Public0"
+                  },
+                  {
+                    "Ref": "Public1"
+                  }
+                ]
+              ]
+            }
+          },
+          {
+            "Namespace": "aws:ec2:vpc",
+            "OptionName": "AssociatePublicIpAddress",
+            "Value": "true"
+          },
+          {
+            "Namespace": "aws:elbv2:loadbalancer",
+            "OptionName": "SecurityGroups",
+            "Value": {
+              "Ref": "LoadBalancerSecurityGroup"
+            }
+          },
+          {
+            "Namespace": "aws:elbv2:loadbalancer",
+            "OptionName": "ManagedSecurityGroup",
+            "Value": {
+              "Ref": "LoadBalancerSecurityGroup"
+            }
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:environment:process:default",
+            "OptionName": "HealthCheckPath",
+            "Value": "/health"
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:environment:process:default",
+            "OptionName": "MatcherHTTPCode",
+            "Value": "200"
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:command",
+            "OptionName": "DeploymentPolicy",
+            "Value": "AllAtOnce"
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:application:environment",
+            "OptionName": "DB_HOST",
+            "Value": {
+              "Fn::GetAtt": [
+                "Database",
+                "Endpoint.Address"
+              ]
+            }
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:application:environment",
+            "OptionName": "DB_NAME",
+            "Value": "tasksdb"
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:application:environment",
+            "OptionName": "DB_SSL",
+            "Value": "true"
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:application:environment",
+            "OptionName": "DEMO_MODE",
+            "Value": {
+              "Ref": "DemoMode"
+            }
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:application:environmentsecrets",
+            "OptionName": "DB_SECRET_JSON",
+            "Value": {
+              "Ref": "DatabaseSecret"
+            }
+          },
+          {
+            "Namespace": "aws:elasticbeanstalk:application:environmentsecrets",
+            "OptionName": "API_KEY",
+            "Value": {
+              "Ref": "ApiSecret"
+            }
+          },
+          {
+            "Fn::If": [
+              "UseHttps",
+              {
+                "Namespace": "aws:elbv2:listener:443",
+                "OptionName": "ListenerEnabled",
+                "Value": "true"
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "UseHttps",
+              {
+                "Namespace": "aws:elbv2:listener:443",
+                "OptionName": "Protocol",
+                "Value": "HTTPS"
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "UseHttps",
+              {
+                "Namespace": "aws:elbv2:listener:443",
+                "OptionName": "SSLCertificateArns",
+                "Value": {
+                  "Ref": "CertificateArn"
+                }
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "UseHttps",
+              {
+                "Namespace": "aws:elbv2:listener:default",
+                "OptionName": "ListenerEnabled",
+                "Value": "false"
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          }
+        ]
+      },
+      "DependsOn": [
+        "InternetRoute",
+        "PublicAssociation0",
+        "PublicAssociation1"
+      ]
+    }
+  },
+  "Outputs": {
+    "EnvironmentName": {
+      "Description": "Beanstalk environment",
+      "Value": {
+        "Ref": "Environment"
+      }
+    },
+    "ApplicationName": {
+      "Description": "Beanstalk application",
+      "Value": {
+        "Ref": "Application"
+      }
+    },
+    "HttpUrl": {
+      "Description": "HTTP demo only; use a custom domain plus ACM for HTTPS",
+      "Value": {
+        "Fn::Sub": "http://${Environment.EndpointURL}"
+      }
+    },
+    "DatabaseId": {
+      "Description": "RDS identifier",
+      "Value": {
+        "Ref": "Database"
+      }
+    },
+    "DatabaseEndpoint": {
+      "Description": "Private RDS hostname",
+      "Value": {
+        "Fn::GetAtt": [
+          "Database",
+          "Endpoint.Address"
+        ]
+      }
+    },
+    "DatabaseSecurityGroup": {
+      "Description": "PostgreSQL ingress security group",
+      "Value": {
+        "Ref": "DatabaseSecurityGroup"
+      }
+    },
+    "AppSecurityGroup": {
+      "Description": "Source security group authorized for PostgreSQL",
+      "Value": {
+        "Ref": "AppSecurityGroup"
+      }
+    },
+    "InstanceRole": {
+      "Description": "Scoped EC2 runtime role",
+      "Value": {
+        "Ref": "InstanceRole"
+      }
+    },
+    "ApiSecretArn": {
+      "Description": "ARN only; retrieve API key locally and do not record it",
+      "Value": {
+        "Ref": "ApiSecret"
+      }
+    }
+  }
+}

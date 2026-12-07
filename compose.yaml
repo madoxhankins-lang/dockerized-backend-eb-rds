@@ -1,0 +1,30 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${DB_USER:?Set DB_USER in .env}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      POSTGRES_DB: ${DB_NAME:-tasksdb}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+  api:
+    build: .
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      # Local PostgreSQL does not have an RDS TLS certificate.
+      NODE_ENV: development
+      DB_HOST: db
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME:-tasksdb}
+      DB_SSL: "false"
+      API_KEY: ${API_KEY:?Set API_KEY in .env}
+      DEMO_MODE: "true"
+    depends_on:
+      db: {condition: service_healthy}
+volumes:
+  postgres-data:
