@@ -2,7 +2,7 @@
 
 This repository improves the supplied Express/PostgreSQL task API and provides a repeatable AWS deployment. The application image uses Node 24, a lockfile install, a non-root runtime, port 3000, health checks, bounded database queries, parameterized SQL, and graceful shutdown.
 
-**Current status:** Docker and local PostgreSQL tested successfully. AWS deployment is blocked by the signed-in account's permissions. See [verification results](docs/VERIFICATION.md). Local PostgreSQL results are not evidence of a live RDS deployment.
+**Current status:** Deployed to AWS Elastic Beanstalk with private RDS PostgreSQL. The application and monitoring CloudFormation stacks completed successfully, and all 13 live integration checks passed with verified database TLS. [Open the live API](http://tasks-assignment-web.eba-qmyhgb3u.us-east-2.elasticbeanstalk.com/) (HTTP classroom demo restricted to the configured client IP). See [verification results](docs/VERIFICATION.md). Alarm breach demonstrations and the required video remain to be completed.
 
 ## Run locally (PowerShell)
 
